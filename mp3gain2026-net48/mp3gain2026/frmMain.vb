@@ -1295,12 +1295,21 @@ Public Class frmMain
         If file.TrackPeak.HasValue Then file.TrackPeak *= factor
         If file.AlbumGain.HasValue Then file.AlbumGain -= steps * StepDb
         If file.AlbumPeak.HasValue Then file.AlbumPeak *= factor
+        ' The min/max gain fields moved too; writing the old ones undid the DLL's own update of the tag
+        If file.MinGlobalGain.HasValue Then file.MinGlobalGain = ShiftGlobalGain(file.MinGlobalGain.Value, steps)
+        If file.MaxGlobalGain.HasValue Then file.MaxGlobalGain = ShiftGlobalGain(file.MaxGlobalGain.Value, steps)
 
         ' Store the levels for later runs, but only real ones: a file that was never analyzed has none, and
         ' writing zeros would make the next analysis trust a 0 dB gain
         If Not _settings.IgnoreTags AndAlso file.TrackGain.HasValue AndAlso file.TrackPeak.HasValue Then
             Await _engine.WriteTagsAsync(file.FilePath, file, targetDb, _settings.PreserveTimestamp, CancellationToken.None)
         End If
+    End Function
+
+    ''' <summary>A frame's gain field after a change: limited to 0-255, and a silent frame's 0 stays 0, as in the DLL.</summary>
+    Private Shared Function ShiftGlobalGain(gain As Integer, steps As Integer) As Integer
+        If gain = 0 Then Return 0
+        Return Math.Max(0, Math.Min(255, gain + steps))
     End Function
 
     ''' <summary>The gain change in steps, lowered so it doesn't clip when "Don't clip" is on.</summary>

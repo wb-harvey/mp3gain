@@ -1686,6 +1686,9 @@ public partial class MainForm : Form
 		if (file.TrackPeak.HasValue) file.TrackPeak *= factor;
 		if (file.AlbumGain.HasValue) file.AlbumGain -= steps * StepDb;
 		if (file.AlbumPeak.HasValue) file.AlbumPeak *= factor;
+		// The min/max gain fields moved too; writing the old ones undid the DLL's own update of the tag
+		if (file.MinGlobalGain.HasValue) file.MinGlobalGain = ShiftGlobalGain(file.MinGlobalGain.Value, steps);
+		if (file.MaxGlobalGain.HasValue) file.MaxGlobalGain = ShiftGlobalGain(file.MaxGlobalGain.Value, steps);
 
 		// Store the levels for later runs, but only real ones: a file that was never analyzed has none, and
 		// writing zeros would make the next analysis trust a 0 dB gain
@@ -1694,6 +1697,9 @@ public partial class MainForm : Form
 			await _engine.WriteTagsAsync(file.FilePath, file, targetDb, _settings.PreserveTimestamp, CancellationToken.None);
 		}
 	}
+
+	/// <summary>A frame's gain field after a change: limited to 0-255, and a silent frame's 0 stays 0, as in the DLL.</summary>
+	private static int ShiftGlobalGain(int gain, int steps) => (gain == 0) ? 0 : Math.Clamp(gain + steps, 0, 255);
 
 	/// <summary>The gain change in steps, lowered so it doesn't clip when "Don't clip" is on.</summary>
 	private int LimitForClipping(Mp3FileInfo file, int steps)
