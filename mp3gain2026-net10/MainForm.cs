@@ -164,10 +164,12 @@ public partial class MainForm : Form
 		toolStripMenuItem.DropDownItems.Add("Select &All", null, delegate
 		{
 			_grid.SelectAll();
+			CapturePickedRows();
 		});
 		toolStripMenuItem.DropDownItems.Add("Select &None", null, delegate
 		{
 			_grid.ClearSelection();
+			CapturePickedRows();
 		});
 		toolStripMenuItem.DropDownItems.Add("&Invert Selection", null, OnInvertSelection);
 		toolStripMenuItem.DropDownItems.Add(new ToolStripSeparator());
@@ -240,6 +242,7 @@ public partial class MainForm : Form
 		};
 		toolStripMenuItem5.DropDownItems.Add(_recalcTagsItem);
 		toolStripMenuItem5.DropDownItems.Add(new ToolStripSeparator());
+		toolStripMenuItem5.DropDownItems.Add("&Save Tags to files", null, OnSaveTags);
 		toolStripMenuItem5.DropDownItems.Add("Remove &Tags from files", null, OnRemoveTags);
 		toolStripMenuItem4.DropDownItems.Add(toolStripMenuItem5);
 		toolStripMenuItem4.DropDownItems.Add(new ToolStripSeparator());
@@ -364,7 +367,8 @@ public partial class MainForm : Form
 		AddToolButton("btnAnalyzeAll", "\ud83d\udd0d  Analyze All", "Analyze all files", OnAnalyzeAll);
 		AddToolButton("btnClearAnalysis", "\ud83e\uddf9  Clear Analysis", "Clear analysis results", OnClearAnalysis);
 		_toolbar.Items.Add(new ToolStripSeparator());
-		AddToolButton("btnApplyGain", "\ud83c\udf9a  Apply Gain", "Apply gain for all analyzed files", OnApplyGain);
+		AddToolButton("btnSaveTags", "\ud83c\udff7  Save Tags", "Save the analysis of the files you picked (all if none) as REPLAYGAIN tags; the audio is not changed", OnSaveTags);
+		AddToolButton("btnApplyGain", "\ud83c\udf9a  Apply Gain", "Apply gain to the files you picked (all if none)", OnApplyGain);
 		_toolbar.Items.Add(new ToolStripSeparator());
 		AddToolButton("btnClear", "\ud83d\uddd1  Clear File List", "Clear file list", OnClear);
 		_toolbar.Items.Add(new ToolStripSeparator());
@@ -513,6 +517,19 @@ public partial class MainForm : Form
 		_grid.CellFormatting += Grid_CellFormatting;
 		_grid.CellPainting += Grid_CellPainting;
 		_grid.KeyDown += Grid_KeyDown;
+		_grid.MouseDown += delegate(object? s, MouseEventArgs e)
+		{
+			// Rows only: a click on a column header or the empty area doesn't pick anything
+			_pickingRows = e.Button == MouseButtons.Left && _grid.HitTest(e.X, e.Y).RowIndex >= 0;
+		};
+		_grid.MouseUp += delegate
+		{
+			if (_pickingRows)
+			{
+				_pickingRows = false;
+				CapturePickedRows();
+			}
+		};
 		base.Controls.Add(_grid);
 		_grid.BringToFront();
 		int filenameDisplayMode = _settings.FilenameDisplayMode;
@@ -655,7 +672,12 @@ public partial class MainForm : Form
 		else if (e.KeyCode == Keys.A && e.Control)
 		{
 			_grid.SelectAll();
+			CapturePickedRows();
 			e.Handled = true;
+		}
+		else if (e.KeyCode is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown or Keys.Home or Keys.End or Keys.Space)
+		{
+			BeginInvoke(CapturePickedRows); // after the grid has moved the selection
 		}
 	}
 
@@ -730,6 +752,7 @@ public partial class MainForm : Form
 					_bindingSource.ResetBindings(metadataChanged: false);
 					_grid.DataSource = null;
 					_grid.DataSource = _bindingSource;
+					RestorePickedRows();
 					_grid.Refresh();
 				});
 			}
@@ -816,6 +839,7 @@ public partial class MainForm : Form
 				_bindingSource.ResetBindings(metadataChanged: false);
 				_grid.DataSource = null;
 				_grid.DataSource = _bindingSource;
+				RestorePickedRows();
 				_grid.Refresh();
 			});
 		}
@@ -979,6 +1003,55 @@ public partial class MainForm : Form
 		}, forceSequential: true);
 	}
 
+	/// <summary>
+	/// Writes the analysis results to the files as REPLAYGAIN tags, without changing the audio (analysis
+	/// itself is read-only, and Apply Gain writes tags only for files whose level it changes).
+	/// </summary>
+	private async void OnSaveTags(object? sender, EventArgs e)
+	{
+		if (_engine == null || _isProcessing)
+		{
+			if (_engine == null)
+			{
+				MessageBox.Show("The native MP3Gain engine failed to initialize. Please check the error log or console.", "Engine Error", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+			}
+			return;
+		}
+		if (_skipTagsItem.Checked)
+		{
+			MessageBox.Show("Tags are set to be ignored.\nTurn off Options > Tag Options > Ignore to save tags.", "MP3Gain 2026", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+			return;
+		}
+		List<Mp3FileInfo> selected = GetPickedOrAllFiles();
+		// Only values from this session: a loaded analysis is Pending, and may not match the file any more
+		List<Mp3FileInfo> targets = selected.Where((Mp3FileInfo f) => (f.Status == FileStatus.Analyzed || f.Status == FileStatus.Applied)
+			&& f.TrackGain.HasValue && f.TrackPeak.HasValue).ToList();
+		if (targets.Count == 0)
+		{
+			MessageBox.Show("No analyzed files to save tags to.\nAnalyze files first.", "MP3Gain 2026", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+			return;
+		}
+		double targetDb = (double)_targetDbSpinner.Value; // read here: the work runs on another thread
+		int saved = 0;
+		await ProcessFilesAsync("Saving Tags", targets, async delegate(Mp3FileInfo file, CancellationToken ct)
+		{
+			// No cancel token: a Cancel stops between files, and the current file keeps its analysis.
+			// The undo is read from the file, so saving can't overwrite it with an older value from the list
+			TagInfo tags = await _engine.ReadTagsAsync(file.FilePath, CancellationToken.None);
+			file.HasUndo = tags.HasUndo;
+			file.UndoLeft = tags.UndoLeft;
+			file.UndoRight = tags.UndoRight;
+			await _engine.WriteTagsAsync(file.FilePath, file, targetDb, _settings.PreserveTimestamp, CancellationToken.None);
+			file.HasExistingTags = true;
+			saved++; // one file at a time (forceSequential)
+		}, forceSequential: true);
+		int failed = targets.Count((Mp3FileInfo f) => f.Status == FileStatus.Error);
+		int notAnalyzed = selected.Count - targets.Count;
+		_statusLabel.Text = $"Tags saved: {saved} file(s)"
+			+ ((notAnalyzed > 0) ? $", {notAnalyzed} not analyzed" : "")
+			+ ((failed > 0) ? $", {failed} error(s)" : "");
+	}
+
 	private async void OnApplyGain(object? sender, EventArgs e)
 	{
 		if (_engine == null || _isProcessing)
@@ -989,7 +1062,7 @@ public partial class MainForm : Form
 			}
 			return;
 		}
-		List<Mp3FileInfo> targets = GetSelectedOrAllFiles(); // the selection, like the other operations (was every file)
+		List<Mp3FileInfo> targets = GetPickedOrAllFiles();
 		if (targets.Count == 0)
 		{
 			MessageBox.Show("No files to apply gain to.\nPlease add files first.", "MP3Gain 2026", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
@@ -1378,6 +1451,7 @@ public partial class MainForm : Form
 		{
 			item.Selected = !item.Selected;
 		}
+		CapturePickedRows();
 	}
 
 	private void OnSaveAnalysis(object? sender, EventArgs e)
@@ -1633,6 +1707,50 @@ public partial class MainForm : Form
 
 	private bool _closeWhenIdle; // the window was closed during a job: close when it stops
 
+	// The rows the user picked. The grid also selects a row by itself (the first one, whenever the list is
+	// bound again), so its selection alone doesn't say what the user wants. Empty: nothing picked, or all.
+	private readonly HashSet<Mp3FileInfo> _pickedFiles = new HashSet<Mp3FileInfo>();
+
+	private bool _pickingRows; // the left button went down on a row
+
+	/// <summary>Remembers the current selection as the user's choice.</summary>
+	private void CapturePickedRows()
+	{
+		_pickedFiles.Clear();
+		if (_grid.SelectedRows.Count == _files.Count)
+		{
+			return; // everything: files added later belong to it too
+		}
+		foreach (DataGridViewRow row in _grid.SelectedRows)
+		{
+			if (row.DataBoundItem is Mp3FileInfo file)
+			{
+				_pickedFiles.Add(file);
+			}
+		}
+	}
+
+	/// <summary>Selects the user's rows again after the list was bound again, which drops the selection.</summary>
+	private void RestorePickedRows()
+	{
+		_pickedFiles.IntersectWith(_files);
+		if (_pickedFiles.Count == 0)
+		{
+			return;
+		}
+		foreach (DataGridViewRow row in _grid.Rows)
+		{
+			row.Selected = row.DataBoundItem is Mp3FileInfo file && _pickedFiles.Contains(file);
+		}
+	}
+
+	/// <summary>The rows the user picked, or every file when none were (Save Tags, Apply Gain).</summary>
+	private List<Mp3FileInfo> GetPickedOrAllFiles()
+	{
+		List<Mp3FileInfo> picked = _files.Where(_pickedFiles.Contains).ToList();
+		return (picked.Count > 0) ? picked : _files.ToList();
+	}
+
 	private List<Mp3FileInfo> GetSelectedOrAllFiles()
 	{
 		if (_grid.SelectedRows.Count > 0 && _grid.SelectedRows.Count < _files.Count)
@@ -1733,6 +1851,7 @@ public partial class MainForm : Form
 			_statusLabel.Text = summary;
 			_statusLabel.ForeColor = ((errors > 0) ? AccentWarning : TextSecondary);
 			_bindingSource.ResetBindings(metadataChanged: false);
+			RestorePickedRows();
 			RefreshGrid();
 			UpdateStatus();
 			if (_settings.BeepWhenFinished && targets.Count > 1)
