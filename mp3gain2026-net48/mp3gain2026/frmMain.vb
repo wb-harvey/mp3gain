@@ -128,8 +128,14 @@ Public Class frmMain
         fileMenu.DropDownItems.Add("&Load Analysis...", Nothing, AddressOf OnLoadAnalysis)
         fileMenu.DropDownItems.Add("&Save Analysis...", Nothing, AddressOf OnSaveAnalysis)
         fileMenu.DropDownItems.Add(New ToolStripSeparator())
-        fileMenu.DropDownItems.Add("Select &All", Nothing, Sub(s, ev) _grid.SelectAll())
-        fileMenu.DropDownItems.Add("Select &None", Nothing, Sub(s, ev) _grid.ClearSelection())
+        fileMenu.DropDownItems.Add("Select &All", Nothing, Sub(s, ev)
+                                                                    _grid.SelectAll()
+                                                                    CapturePickedRows()
+                                                                End Sub)
+        fileMenu.DropDownItems.Add("Select &None", Nothing, Sub(s, ev)
+                                                                     _grid.ClearSelection()
+                                                                     CapturePickedRows()
+                                                                 End Sub)
         fileMenu.DropDownItems.Add("&Invert Selection", Nothing, AddressOf OnInvertSelection)
         fileMenu.DropDownItems.Add(New ToolStripSeparator())
         fileMenu.DropDownItems.Add("Clear &Selected File(s)", Nothing, AddressOf OnClearSelected)
@@ -181,6 +187,7 @@ Public Class frmMain
         _recalcTagsItem = New ToolStripMenuItem("&Re-calculate (do not read tags)") With {.CheckOnClick = True, .Checked = _settings.RecalcTags}
         tagOptionsItem.DropDownItems.Add(_recalcTagsItem)
         tagOptionsItem.DropDownItems.Add(New ToolStripSeparator())
+        tagOptionsItem.DropDownItems.Add("&Save Tags to files", Nothing, AddressOf OnSaveTags)
         tagOptionsItem.DropDownItems.Add("Remove &Tags from files", Nothing, AddressOf OnRemoveTags)
         optionsMenu.DropDownItems.Add(tagOptionsItem)
 
@@ -297,7 +304,8 @@ Public Class frmMain
 
         _toolbar.Items.Add(New ToolStripSeparator())
 
-        AddToolButton("btnApplyGain", "🎚  Apply Gain", "Apply gain for all analyzed files", AddressOf OnApplyGain)
+        AddToolButton("btnSaveTags", "🏷  Save Tags", "Save the analysis of the files you picked (all if none) as REPLAYGAIN tags; the audio is not changed", AddressOf OnSaveTags)
+        AddToolButton("btnApplyGain", "🎚  Apply Gain", "Apply gain to the files you picked (all if none)", AddressOf OnApplyGain)
 
         _toolbar.Items.Add(New ToolStripSeparator())
         AddToolButton("btnClear", "🗑  Clear File List", "Clear file list", AddressOf OnClear)
@@ -448,6 +456,14 @@ Public Class frmMain
         AddHandler _grid.CellFormatting, AddressOf Grid_CellFormatting
         AddHandler _grid.CellPainting, AddressOf Grid_CellPainting
         AddHandler _grid.KeyDown, AddressOf Grid_KeyDown
+        ' Rows only: a click on a column header or the empty area doesn't pick anything
+        AddHandler _grid.MouseDown, Sub(s, ev) _pickingRows = ev.Button = MouseButtons.Left AndAlso _grid.HitTest(ev.X, ev.Y).RowIndex >= 0
+        AddHandler _grid.MouseUp, Sub(s, ev)
+                                      If _pickingRows Then
+                                          _pickingRows = False
+                                          CapturePickedRows()
+                                      End If
+                                  End Sub
 
         Me.Controls.Add(_grid)
         _grid.BringToFront()
@@ -545,7 +561,13 @@ Public Class frmMain
             e.Handled = True
         ElseIf e.KeyCode = Keys.A AndAlso e.Control Then
             _grid.SelectAll()
+            CapturePickedRows()
             e.Handled = True
+        Else
+            Select Case e.KeyCode
+                Case Keys.Up, Keys.Down, Keys.PageUp, Keys.PageDown, Keys.Home, Keys.End, Keys.Space
+                    BeginInvoke(New Action(AddressOf CapturePickedRows)) ' after the grid has moved the selection
+            End Select
         End If
     End Sub
 
@@ -612,6 +634,7 @@ Public Class frmMain
                                                                       _bindingSource.ResetBindings(False)
                                                                       _grid.DataSource = Nothing
                                                                       _grid.DataSource = _bindingSource
+                                                                      RestorePickedRows()
                                                                       _grid.Refresh()
                                                                   End Sub))
                                     End If
@@ -692,6 +715,7 @@ Public Class frmMain
                                              _bindingSource.ResetBindings(False)
                                              _grid.DataSource = Nothing
                                              _grid.DataSource = _bindingSource
+                                             RestorePickedRows()
                                              _grid.Refresh()
                                          End Sub))
             End If
@@ -804,10 +828,54 @@ Public Class frmMain
                                                             End Function)
     End Sub
 
+    ''' <summary>
+    ''' Writes the analysis results to the files as REPLAYGAIN tags, without changing the audio (analysis
+    ''' itself is read-only, and Apply Gain writes tags only for files whose level it changes).
+    ''' </summary>
+    Private Async Sub OnSaveTags(sender As Object, e As EventArgs)
+        If _engine Is Nothing OrElse _isProcessing Then Return
+
+        If _skipTagsItem.Checked Then
+            MessageBox.Show("Tags are set to be ignored." & vbCrLf & "Turn off Options > Tag Options > Ignore to save tags.",
+                "MP3Gain 2026", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim selected = GetPickedOrAllFiles()
+        ' Only values from this session: a loaded analysis is Pending, and may not match the file any more
+        Dim targets = selected.Where(Function(f) (f.Status = FileStatus.Analyzed OrElse f.Status = FileStatus.Applied) AndAlso
+                                         f.TrackGain.HasValue AndAlso f.TrackPeak.HasValue).ToList()
+        If targets.Count = 0 Then
+            MessageBox.Show("No analyzed files to save tags to." & vbCrLf & "Analyze files first.",
+                "MP3Gain 2026", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim targetDb As Double = CDbl(_targetDbSpinner.Value)
+        Dim saved As Integer = 0
+        Await ProcessFilesAsync("Saving Tags", targets, Async Function(file, ct)
+                                                            ' No cancel token: a Cancel stops between files, and the current file keeps its analysis.
+                                                            ' The undo is read from the file, so saving can't overwrite it with an older value from the list
+                                                            Dim tags = Await _engine.ReadTagsAsync(file.FilePath, CancellationToken.None)
+                                                            file.HasUndo = tags.HasUndo
+                                                            file.UndoLeft = tags.UndoLeft
+                                                            file.UndoRight = tags.UndoRight
+                                                            Await _engine.WriteTagsAsync(file.FilePath, file, targetDb, _settings.PreserveTimestamp, CancellationToken.None)
+                                                            file.HasExistingTags = True
+                                                            saved += 1
+                                                        End Function)
+
+        Dim failed As Integer = targets.Where(Function(f) f.Status = FileStatus.Error).Count()
+        Dim notAnalyzed As Integer = selected.Count - targets.Count
+        _statusLabel.Text = $"Tags saved: {saved} file(s)" &
+            If(notAnalyzed > 0, $", {notAnalyzed} not analyzed", "") &
+            If(failed > 0, $", {failed} error(s)", "")
+    End Sub
+
     Private Async Sub OnApplyGain(sender As Object, e As EventArgs)
         If _engine Is Nothing OrElse _isProcessing Then Return
 
-        Dim targets = GetSelectedOrAllFiles() ' the selection, like the other operations (was every file)
+        Dim targets = GetPickedOrAllFiles()
         If targets.Count = 0 Then
             MessageBox.Show("No files to apply gain to." & vbCrLf & "Please add files first.",
                 "MP3Gain 2026", MessageBoxButtons.OK, MessageBoxIcon.Information)
@@ -1117,6 +1185,7 @@ Public Class frmMain
         For Each row As DataGridViewRow In _grid.Rows
             row.Selected = Not row.Selected
         Next
+        CapturePickedRows()
     End Sub
 
     Private Sub OnSaveAnalysis(sender As Object, e As EventArgs)
@@ -1320,6 +1389,38 @@ Public Class frmMain
         Return steps
     End Function
 
+    ' The rows the user picked. The grid also selects a row by itself (the first one, whenever the list is
+    ' bound again), so its selection alone doesn't say what the user wants. Empty: nothing picked, or all.
+    Private ReadOnly _pickedFiles As New HashSet(Of Mp3FileInfo)()
+
+    Private _pickingRows As Boolean ' the left button went down on a row
+
+    ''' <summary>Remembers the current selection as the user's choice.</summary>
+    Private Sub CapturePickedRows()
+        _pickedFiles.Clear()
+        If _grid.SelectedRows.Count = _files.Count Then Return ' everything: files added later belong to it too
+        For Each row As DataGridViewRow In _grid.SelectedRows
+            Dim file = TryCast(row.DataBoundItem, Mp3FileInfo)
+            If file IsNot Nothing Then _pickedFiles.Add(file)
+        Next
+    End Sub
+
+    ''' <summary>Selects the user's rows again after the list was bound again, which drops the selection.</summary>
+    Private Sub RestorePickedRows()
+        _pickedFiles.IntersectWith(_files)
+        If _pickedFiles.Count = 0 Then Return
+        For Each row As DataGridViewRow In _grid.Rows
+            Dim file = TryCast(row.DataBoundItem, Mp3FileInfo)
+            row.Selected = file IsNot Nothing AndAlso _pickedFiles.Contains(file)
+        Next
+    End Sub
+
+    ''' <summary>The rows the user picked, or every file when none were (Save Tags, Apply Gain).</summary>
+    Private Function GetPickedOrAllFiles() As List(Of Mp3FileInfo)
+        Dim picked = _files.Where(Function(f) _pickedFiles.Contains(f)).ToList()
+        Return If(picked.Count > 0, picked, _files.ToList())
+    End Function
+
     Private Function GetSelectedOrAllFiles() As List(Of Mp3FileInfo)
         If _grid.SelectedRows.Count > 0 AndAlso _grid.SelectedRows.Count < _files.Count Then
             Return _grid.SelectedRows.Cast(Of DataGridViewRow)() _
@@ -1418,6 +1519,7 @@ Public Class frmMain
             _statusLabel.ForeColor = If(errors > 0, AccentWarning, TextSecondary)
 
             _bindingSource.ResetBindings(False)
+            RestorePickedRows()
             RefreshGrid()
             UpdateStatus()
 
